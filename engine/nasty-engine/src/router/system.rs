@@ -1176,6 +1176,32 @@ fn diagnostics_access(session: &Session) -> bool {
     session.role == Role::Admin && session.filesystem.is_none() && session.owner.is_none()
 }
 
+/// Running WebUI copies as (filesystem, job id, percent, detail). Neither
+/// names a path: the status band is shared by every signed-in user. The job
+/// id keeps two copies to one filesystem apart.
+fn running_copies(state: &AppState) -> Vec<(String, String, Option<f32>, String)> {
+    state
+        .jobs
+        .list()
+        .into_iter()
+        .filter(|j| {
+            j.kind == crate::FILES_COPY_JOB && j.state == nasty_common::jobs::JobState::Running
+        })
+        .map(|j| {
+            let progress = j.progress.unwrap_or_default();
+            let percent = (progress.bytes_total > 0)
+                .then(|| (progress.bytes_done as f64 / progress.bytes_total as f64 * 100.0) as f32);
+            let detail = format!(
+                "Copying files to {} — {} of {}",
+                j.filesystem,
+                human_bytes(progress.bytes_done),
+                human_bytes(progress.bytes_total)
+            );
+            (j.filesystem, j.id, percent, detail)
+        })
+        .collect()
+}
+
 fn filesystem_visible(name: &str, filter: Option<&str>) -> bool {
     filter.is_none_or(|filter| name == filter)
 }
@@ -1214,12 +1240,23 @@ async fn build_system_status(state: &AppState) -> (nasty_system::SystemStatus, u
             for dev in &fs.devices {
                 if dev.state.as_deref() == Some("evacuating") {
                     let short = dev.path.rsplit('/').next().unwrap_or(&dev.path);
+                    let removing = state
+                        .jobs
+                        .running(super::fs::DEVICE_REMOVE_JOB, &dev.path)
+                        .is_some();
+                    if !removing && evacuation_drained(dev.has_data.as_deref()) {
+                        continue;
+                    }
                     operations.push(nasty_system::ActiveOperation {
-                        kind: "evacuate".to_string(),
+                        kind: if removing { "remove" } else { "evacuate" }.to_string(),
                         fs: fs.name.clone(),
                         target: Some(dev.path.clone()),
                         progress_percent: None,
-                        detail: format!("Evacuating {short}"),
+                        detail: if removing {
+                            format!("Removing {short}")
+                        } else {
+                            format!("Evacuating {short}")
+                        },
                     });
                 }
             }
@@ -1252,6 +1289,16 @@ async fn build_system_status(state: &AppState) -> (nasty_system::SystemStatus, u
                 });
             }
         }
+    }
+
+    for (fs, id, progress_percent, detail) in running_copies(state) {
+        operations.push(nasty_system::ActiveOperation {
+            kind: "copy".to_string(),
+            fs,
+            target: Some(id),
+            progress_percent,
+            detail,
+        });
     }
 
     (
@@ -1322,20 +1369,45 @@ async fn build_operations(
                 .map(|c| (c.bytes_seen, c.bytes_moved))
         };
 
-        // Running evacuations (bcachefs marks the member "evacuating").
+        // Running evacuations (bcachefs marks the member "evacuating"). A
+        // removal drains the same way, so its row is the removal's.
+        let removals: Vec<_> = state
+            .jobs
+            .list()
+            .into_iter()
+            .filter(|j| {
+                j.kind == super::fs::DEVICE_REMOVE_JOB
+                    && j.filesystem == fs.name
+                    && j.state == nasty_common::jobs::JobState::Running
+            })
+            .collect();
         for dev in &fs.devices {
             if dev.state.as_deref() == Some("evacuating") {
                 let short = dev.path.rsplit('/').next().unwrap_or(&dev.path);
-                let mut detail = format!("Draining {short}");
-                if let Some((_, m)) = moved("evacuate").filter(|&(_, m)| m > 0) {
+                let removal = removals.iter().find(|j| j.target == dev.path);
+                // bcachefs keeps the member "evacuating" after it drains, so a
+                // finished evacuation would otherwise read as running forever.
+                let drained = removal.is_none() && evacuation_drained(dev.has_data.as_deref());
+                let mut detail = match removal {
+                    Some(j) if j.cancel_requested => format!("Cancelling removal of {short}"),
+                    Some(_) => format!("Removing {short}"),
+                    None if drained => format!("Drained {short}, ready to remove"),
+                    None => format!("Draining {short}"),
+                };
+                if let Some((_, m)) = moved("evacuate").filter(|&(_, m)| m > 0 && !drained) {
                     detail += &format!(" — {} drained", human_bytes(m));
                 }
                 ops.push(nasty_system::Operation {
-                    kind: "evacuate".into(),
+                    kind: if removal.is_some() {
+                        "remove"
+                    } else {
+                        "evacuate"
+                    }
+                    .into(),
                     fs: fs.name.clone(),
                     target: Some(dev.path.clone()),
                     run_id: None,
-                    state: "running".into(),
+                    state: if drained { "idle" } else { "running" }.into(),
                     progress_percent: None,
                     last_run_at: None,
                     last_duration_secs: None,
@@ -1344,10 +1416,39 @@ async fn build_operations(
                     next_run_at: None,
                     schedule_error: None,
                     detail,
-                    control: "cancel".into(),
+                    control: if removal.is_some_and(|j| j.cancel_requested) {
+                        "none".into()
+                    } else {
+                        "cancel".into()
+                    },
                 });
                 any_evacuating = true;
             }
+        }
+        // Removals with nothing draining yet, or of a missing member (no
+        // data to move): still running, but not cancellable from here.
+        for job in removals.iter().filter(|j| {
+            !fs.devices
+                .iter()
+                .any(|d| d.path == j.target && d.state.as_deref() == Some("evacuating"))
+        }) {
+            ops.push(nasty_system::Operation {
+                kind: "remove".into(),
+                fs: fs.name.clone(),
+                target: Some(job.target.clone()),
+                run_id: None,
+                state: "running".into(),
+                progress_percent: None,
+                last_run_at: None,
+                last_duration_secs: None,
+                last_outcome: None,
+                schedule: None,
+                next_run_at: None,
+                schedule_error: None,
+                detail: format!("Removing {}", job.target),
+                control: "none".into(),
+            });
+            any_evacuating = true;
         }
         // Scrub — always shown, running or idle, so the operator can start
         // one from here. Percent stays from the CLI (bcachefs computes it
@@ -1473,6 +1574,27 @@ async fn build_operations(
             });
         }
     }
+    for (fs, id, progress_percent, detail) in running_copies(state) {
+        if !filesystem_visible(&fs, filesystem_filter) {
+            continue;
+        }
+        ops.push(nasty_system::Operation {
+            kind: "copy".into(),
+            fs,
+            target: Some(id),
+            run_id: None,
+            state: "running".into(),
+            progress_percent,
+            last_run_at: None,
+            last_duration_secs: None,
+            last_outcome: None,
+            schedule: None,
+            next_run_at: None,
+            schedule_error: None,
+            detail,
+            control: "none".into(),
+        });
+    }
     if !any_evacuating {
         ops.push(evacuate_idle_row());
     }
@@ -1522,6 +1644,15 @@ fn scrub_outcome_name(status: &nasty_storage::filesystem::ScrubStatus) -> Option
         (Some(ScrubOutcome::Cancelled), _) => Some("cancelled"),
         (None, _) => None,
     }
+}
+
+/// An evacuating member whose usage shows nothing left to move. Journal
+/// buckets stay allocated until the device is removed, so they don't count.
+fn evacuation_drained(has_data: Option<&str>) -> bool {
+    has_data
+        .unwrap_or_default()
+        .split(',')
+        .all(|t| matches!(t.trim(), "" | "journal" | "sb"))
 }
 
 /// The single informational row shown when no device is evacuating, so the
@@ -1750,8 +1881,8 @@ mod tests {
 #[cfg(test)]
 mod operations_tests {
     use super::{
-        diagnostics_access, evacuate_idle_row, filesystem_visible, scrub_idle_detail,
-        scrub_outcome_name, system_inventory_access_error,
+        diagnostics_access, evacuate_idle_row, evacuation_drained, filesystem_visible,
+        scrub_idle_detail, scrub_outcome_name, system_inventory_access_error,
     };
     use crate::auth::{Role, Session};
     use nasty_storage::filesystem::{ScrubErrorKind, ScrubOutcome, ScrubStatus};
@@ -1876,6 +2007,14 @@ mod operations_tests {
             scrub_idle_detail(&status(Some(1_700_000_000), None)),
             "Idle"
         );
+    }
+
+    #[test]
+    fn evacuation_drained_ignores_journal_only() {
+        assert!(evacuation_drained(None));
+        assert!(evacuation_drained(Some("journal")));
+        assert!(!evacuation_drained(Some("journal,btree")));
+        assert!(!evacuation_drained(Some("parity,stripe")));
     }
 
     #[test]

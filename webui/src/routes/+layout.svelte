@@ -54,6 +54,7 @@
 		ExternalLink,
 		MessageCircle,
 		Code2,
+		Globe,
 		Search,
 		AlertTriangle,
 		EyeOff,
@@ -1317,6 +1318,9 @@
 							terminalStatus.value === 'connecting' ? 'text-amber-500' : 'text-muted-foreground/50'
 						}">{terminalStatus.value}</span>
 					{/if}
+					{#if currentNav.href === '/terminal' && terminalStatus.toolbar}
+						<div class="ml-3">{@render terminalStatus.toolbar()}</div>
+					{/if}
 				</div>
 
 				<!-- Centered banners — reload and reboot notifications -->
@@ -1441,6 +1445,12 @@
 									Glossary
 								</a>
 								<div class="my-1 border-t border-border"></div>
+								<a href="https://nasty-project.eu" target="_blank" rel="noopener noreferrer"
+									class="flex items-center gap-2 rounded px-3 py-2 text-sm text-popover-foreground no-underline hover:bg-accent transition-colors">
+									<Globe size={15} />
+									Website
+									<ExternalLink size={12} class="ml-auto text-muted-foreground" />
+								</a>
 								<a href="https://github.com/nasty-project" target="_blank" rel="noopener noreferrer"
 									class="flex items-center gap-2 rounded px-3 py-2 text-sm text-popover-foreground no-underline hover:bg-accent transition-colors">
 									<Code2 size={15} />

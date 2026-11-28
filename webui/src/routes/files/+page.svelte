@@ -1,9 +1,10 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import type { ExternalDrive, Job } from '$lib/types';
 	import { goto } from '$app/navigation';
 	import { Card, CardContent } from '$lib/components/ui/card';
 	import { Button } from '$lib/components/ui/button';
-	import { FolderOpen, File, ArrowUp, Upload, FolderPlus, Trash2, Image, Film, Music, FileText, Download, Pencil, Copy, FolderInput, Share2, Check, RotateCcw, Calculator, Loader2 } from '@lucide/svelte';
+	import { FolderOpen, File, ArrowUp, Upload, FolderPlus, Trash2, Image, Film, Music, FileText, Download, Pencil, Copy, FolderInput, Share2, Check, RotateCcw, Calculator, Loader2, HardDrive } from '@lucide/svelte';
 	import SortTh from '$lib/components/SortTh.svelte';
 	import PathPicker from '$lib/components/PathPicker.svelte';
 	import { getClient } from '$lib/client';
@@ -158,6 +159,7 @@
 	let shareUrl: string | null = $state(null);
 	let shareCopied = $state(false);
 	let canCreateGuestShares = $state(false);
+	let isAdmin = $state(false);
 
 	function openShare(entry: FileEntry) {
 		shareTarget = entry;
@@ -279,40 +281,134 @@
 	async function runPickerAction(destAbs: string) {
 		pickerOpen = false;
 		const destRel = relFromHostPath(destAbs);
-		const endpoint = pickerMode === 'copy' ? '/api/files/copy' : '/api/files/rename';
-		const verb = pickerMode === 'copy' ? 'copy' : 'move';
 		const targets = pickerTargets.slice();
 		pickerTargets = [];
+		// Copying or moving onto itself is skipped silently.
+		const items = targets
+			.map((entry) => ({
+				name: entry.name,
+				from: currentPath ? `${currentPath}/${entry.name}` : entry.name,
+				to: destRel ? `${destRel}/${entry.name}` : entry.name,
+			}))
+			.filter((item) => item.from !== item.to);
+		if (pickerMode === 'copy') {
+			await startCopy(items);
+		} else {
+			await runMove(items);
+		}
+		clearSelection();
+		await browse(currentPath);
+	}
 
+	// Copies run as engine jobs (#1080): one request starts the whole batch,
+	// and its progress is polled from /api/files/jobs.
+	async function startCopy(items: { from: string; to: string }[]) {
+		if (items.length === 0) return;
+		try {
+			const res = await fetch('/api/files/copy', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ items: items.map(({ from, to }) => ({ from, to })) }),
+			});
+			const data = await res.json().catch(() => ({}));
+			if (!res.ok) {
+				toastError(`Copy failed: ${data.error || res.statusText}`);
+				return;
+			}
+			watchedJobs = [...watchedJobs, (data as Job).id];
+		} catch (e) {
+			toastError(`Copy failed: ${e instanceof Error ? e.message : String(e)}`);
+			return;
+		}
+		await loadCopyJobs();
+	}
+
+	async function runMove(items: { name: string; from: string; to: string }[]) {
 		bulkActionRunning = true;
 		const errors: string[] = [];
-		for (let i = 0; i < targets.length; i++) {
-			const entry = targets[i];
-			bulkActionStatus = `${verb} ${i + 1}/${targets.length}: ${entry.name}`;
-			const from = currentPath ? `${currentPath}/${entry.name}` : entry.name;
-			const to = destRel ? `${destRel}/${entry.name}` : entry.name;
-			if (from === to) continue; // copying/moving onto self → skip silently
+		for (let i = 0; i < items.length; i++) {
+			const item = items[i];
+			bulkActionStatus = `move ${i + 1}/${items.length}: ${item.name}`;
 			try {
-				const res = await fetch(endpoint, {
+				const res = await fetch('/api/files/rename', {
 					method: 'POST',
 					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ from, to }),
+					body: JSON.stringify({ from: item.from, to: item.to }),
 				});
 				if (!res.ok) {
 					const data = await res.json().catch(() => ({}));
-					errors.push(`${entry.name}: ${data.error || res.statusText}`);
+					errors.push(`${item.name}: ${data.error || res.statusText}`);
 				}
 			} catch (e) {
-				errors.push(`${entry.name}: ${e instanceof Error ? e.message : String(e)}`);
+				errors.push(`${item.name}: ${e instanceof Error ? e.message : String(e)}`);
 			}
 		}
 		bulkActionRunning = false;
 		bulkActionStatus = '';
 		if (errors.length > 0) {
-			alert(`${verb} finished with ${errors.length} error(s):\n\n${errors.join('\n')}`);
+			alert(`move finished with ${errors.length} error(s):\n\n${errors.join('\n')}`);
 		}
-		clearSelection();
-		await browse(currentPath);
+	}
+
+	const DISMISSED_JOBS_KEY = 'nasty.files.dismissedCopyJobs';
+	let copyJobs: Job[] = $state([]);
+	// Jobs started or seen running here; they stay listed when they succeed.
+	let watchedJobs: string[] = $state([]);
+	let dismissedJobs: string[] = $state(readDismissedJobs());
+	let copyJobsTimer: ReturnType<typeof setTimeout> | undefined;
+
+	// Running copies, failed ones until dismissed (so a closed tab does not
+	// lose them), and successes this page watched.
+	const visibleCopyJobs = $derived(
+		copyJobs.filter((job) =>
+			job.state === 'running' ||
+			(!dismissedJobs.includes(job.id) && (job.state !== 'succeeded' || watchedJobs.includes(job.id)))
+		)
+	);
+
+	function readDismissedJobs(): string[] {
+		try {
+			return JSON.parse(localStorage.getItem(DISMISSED_JOBS_KEY) ?? '[]');
+		} catch {
+			return [];
+		}
+	}
+
+	function dismissCopyJob(id: string) {
+		// Finished jobs leave the engine within a day; keep only ids still listed.
+		dismissedJobs = [...dismissedJobs.filter((d) => copyJobs.some((j) => j.id === d)), id];
+		try {
+			localStorage.setItem(DISMISSED_JOBS_KEY, JSON.stringify(dismissedJobs));
+		} catch {
+			// Private windows can refuse storage; the dismissal still holds here.
+		}
+	}
+
+	async function loadCopyJobs() {
+		clearTimeout(copyJobsTimer);
+		try {
+			const res = await fetch('/api/files/jobs');
+			if (res.ok) {
+				const next: Job[] = await res.json();
+				const wasRunning = copyJobs.filter((j) => j.state === 'running').map((j) => j.id);
+				const finished = next.some((j) => j.state !== 'running' && wasRunning.includes(j.id));
+				watchedJobs = [...new Set([...watchedJobs, ...next.filter((j) => j.state === 'running').map((j) => j.id)])];
+				copyJobs = next;
+				if (finished) await browse(currentPath);
+			}
+		} catch {
+			// Keep the last list; the next poll retries.
+		}
+		if (copyJobs.some((j) => j.state === 'running')) {
+			copyJobsTimer = setTimeout(loadCopyJobs, 1000);
+		}
+	}
+
+	function copyJobTitle(job: Job): string {
+		const dest = job.target.replace(/^\/fs\/?/, '') || '/';
+		if (job.state === 'running') return `Copying to ${dest}`;
+		if (job.state === 'succeeded') return `Copied to ${dest}`;
+		return `Copy to ${dest} finished with errors`;
 	}
 
 	async function runBulkDelete() {
@@ -368,12 +464,52 @@
 	onMount(() => {
 		const initial = new URLSearchParams(window.location.search).get('path');
 		browse(initial ? initial.replace(/^\/fs\/?/, '') : '');
+		loadCopyJobs();
 		getClient().call<{ role: string; scoped: boolean }>('auth.me')
 			.then((session) => {
 				canCreateGuestShares = !session.scoped && (session.role === 'admin' || session.role === 'operator');
+				isAdmin = !session.scoped && session.role === 'admin';
+				if (isAdmin) loadExternalDrives();
 			})
 			.catch(() => { canCreateGuestShares = false; });
+		return () => clearTimeout(copyJobsTimer);
 	});
+
+	// External drives (#1080) mount read-only and browse as `@external/<name>`.
+	const EXTERNAL_PREFIX = '@external';
+	const inExternal = $derived(currentPath.split('/').filter(Boolean)[0] === EXTERNAL_PREFIX);
+	let externalDrives: ExternalDrive[] = $state([]);
+	let externalBusy = $state('');
+
+	async function loadExternalDrives() {
+		try {
+			externalDrives = await getClient().call<ExternalDrive[]>('device.external.list');
+		} catch {
+			externalDrives = [];
+		}
+	}
+
+	async function mountExternal(drive: ExternalDrive) {
+		externalBusy = drive.name;
+		const mounted = await withToast(
+			() => getClient().call<ExternalDrive>('device.external.mount', { device: drive.device }),
+			`${drive.label || drive.name} mounted read-only`
+		);
+		externalBusy = '';
+		await loadExternalDrives();
+		if (mounted) await browse(`${EXTERNAL_PREFIX}/${mounted.name}`);
+	}
+
+	async function ejectExternal(drive: ExternalDrive) {
+		externalBusy = drive.name;
+		await withToast(
+			() => getClient().call('device.external.unmount', { device: drive.name }),
+			`${drive.label || drive.name} ejected; it can be unplugged`
+		);
+		externalBusy = '';
+		await loadExternalDrives();
+		if (inExternal) await browse('');
+	}
 
 	// True when the current path is inside a read-only snapshot, i.e. the
 	// component after the filesystem (`<fs>/<subvol>@<snap>/…`) contains '@'.
@@ -413,6 +549,8 @@
 
 	async function browse(path: string) {
 		loading = true;
+		// A drive plugged in since the last visit shows up at the top level.
+		if (isAdmin && !path) loadExternalDrives();
 		try {
 			const res = await fetch(`/api/files/browse?path=${encodeURIComponent(path)}`);
 			const data = await res.json();
@@ -471,7 +609,7 @@
 	const breadcrumbs = $derived.by(() => {
 		const parts = currentPath.split('/').filter(Boolean);
 		return parts.map((part, i) => ({
-			label: part,
+			label: i === 0 && part === EXTERNAL_PREFIX ? 'External drives' : part,
 			path: parts.slice(0, i + 1).join('/'),
 		}));
 	});
@@ -677,12 +815,12 @@
 				<ArrowUp size={14} class="mr-1" /> Up
 			</Button>
 		{/if}
-		{#if !isRoot}
+		{#if !isRoot && !inExternal}
 			<Button variant="outline" size="sm" onclick={triggerUpload} disabled={uploading}>
 				<Upload size={14} class="mr-1" /> Upload
 			</Button>
 		{/if}
-		{#if !isRoot}
+		{#if !isRoot && !inExternal}
 			<Button variant="outline" size="sm" onclick={() => { showMkdir = true; newDirName = ''; }}>
 				<FolderPlus size={14} class="mr-1" /> New Folder
 			</Button>
@@ -706,11 +844,26 @@
 	</div>
 {/if}
 
+{#if inExternal}
+	<div class="mb-3 flex items-start gap-2 rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-sm text-sky-300">
+		<HardDrive size={16} class="mt-0.5 shrink-0" />
+		<span>
+			You're viewing an <span class="font-medium">external drive</span>, mounted read-only. Select files or folders
+			and click <span class="font-medium">Copy</span> to bring them into a filesystem. Eject it from the top level of
+			Files before unplugging.
+		</span>
+	</div>
+{/if}
+
 {#if selected.size > 0 && !isRoot}
 	<div class="mb-3 flex items-center gap-2 rounded-md border border-border bg-muted/30 px-3 py-2">
 		<span class="text-sm font-medium">{selected.size} selected</span>
 		<div class="ml-auto flex items-center gap-2">
-			{#if inSnapshot}
+			{#if inExternal}
+				<Button size="sm" variant="outline" onclick={() => openPicker(selectedEntries(), 'copy')} disabled={bulkActionRunning}>
+					<Copy size={14} class="mr-1" /> Copy
+				</Button>
+			{:else if inSnapshot}
 				<Button size="sm" onclick={() => restoreConfirm = true} disabled={bulkActionRunning}>
 					<RotateCcw size={14} class="mr-1" /> Restore
 				</Button>
@@ -742,6 +895,53 @@
 	</div>
 {/if}
 
+<!-- Copy jobs -->
+{#each visibleCopyJobs as job (job.id)}
+	{@const progress = job.progress}
+	<div class="mb-3 rounded-md border border-border px-3 py-2 text-sm">
+		<div class="flex items-center gap-2">
+			{#if job.state === 'running'}
+				<Loader2 size={14} class="shrink-0 animate-spin text-muted-foreground" />
+			{:else if job.state === 'succeeded'}
+				<Check size={14} class="shrink-0 text-green-500" />
+			{/if}
+			<span class="min-w-0 flex-1 truncate font-mono" title={job.target}>{copyJobTitle(job)}</span>
+			{#if progress}
+				<span class="shrink-0 tabular-nums text-muted-foreground">
+					{formatSize(progress.bytes_done)} / {formatSize(progress.bytes_total)}
+				</span>
+			{/if}
+			{#if job.state !== 'running'}
+				<Button size="sm" variant="ghost" onclick={() => dismissCopyJob(job.id)}>Dismiss</Button>
+			{/if}
+		</div>
+		{#if job.state === 'running' && progress}
+			<div class="mt-2 h-2 w-full overflow-hidden rounded-full bg-muted">
+				<div
+					class="h-full rounded-full bg-primary transition-all"
+					style="width: {progress.bytes_total > 0 ? Math.min(100, (progress.bytes_done / progress.bytes_total) * 100) : 0}%"
+				></div>
+			</div>
+			{#if progress.current}
+				<div class="mt-1 truncate font-mono text-xs text-muted-foreground" title={progress.current}>{progress.current}</div>
+			{/if}
+		{/if}
+		{#if progress && progress.error_count > 0}
+			<details class="mt-1 text-xs text-red-400">
+				<summary class="cursor-pointer">{progress.error_count} {progress.error_count === 1 ? 'error' : 'errors'}</summary>
+				<ul class="mt-1 space-y-0.5">
+					{#each progress.errors as error, i (i)}
+						<li class="break-all font-mono">{error}</li>
+					{/each}
+					{#if progress.error_count > progress.errors.length}
+						<li>…and {progress.error_count - progress.errors.length} more</li>
+					{/if}
+				</ul>
+			</details>
+		{/if}
+	</div>
+{/each}
+
 <!-- Upload progress -->
 {#if uploading}
 	<div class="mb-4 rounded-md border border-border p-3">
@@ -763,6 +963,36 @@
 			onkeydown={(e) => { if (e.key === 'Enter') createDir(); if (e.key === 'Escape') showMkdir = false; }} />
 		<Button size="sm" onclick={createDir}>Create</Button>
 		<Button variant="secondary" size="sm" onclick={() => showMkdir = false}>Cancel</Button>
+	</div>
+{/if}
+
+<!-- External drives (admins, top level only) -->
+{#if isRoot && isAdmin && externalDrives.length > 0}
+	<div class="mb-4 rounded-md border border-border">
+		<div class="border-b border-border px-3 py-2 text-sm font-semibold">External drives</div>
+		{#each externalDrives as drive (drive.name)}
+			<div class="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-3 py-2 text-sm last:border-b-0">
+				<HardDrive size={16} class="shrink-0 text-muted-foreground" />
+				<div class="min-w-0 flex-1">
+					<div class="truncate font-medium">{drive.label || drive.model || drive.name}</div>
+					<div class="truncate text-xs text-muted-foreground">
+						{#if drive.device}
+							{drive.device} · {drive.fs_type} · {formatSize(drive.size_bytes)}{drive.transport ? ` · ${drive.transport.toUpperCase()}` : ''}
+						{:else}
+							Unplugged without ejecting · {drive.fs_type}
+						{/if}
+					</div>
+				</div>
+				{#if drive.mounted}
+					{#if drive.device}
+						<Button size="sm" variant="outline" onclick={() => browse(`${EXTERNAL_PREFIX}/${drive.name}`)}>Open</Button>
+					{/if}
+					<Button size="sm" variant="outline" onclick={() => ejectExternal(drive)} disabled={externalBusy === drive.name}>Eject</Button>
+				{:else}
+					<Button size="sm" variant="outline" onclick={() => mountExternal(drive)} disabled={externalBusy === drive.name}>Mount</Button>
+				{/if}
+			</div>
+		{/each}
 	</div>
 {/if}
 
@@ -871,7 +1101,7 @@
 										<Download size={14} />
 									</a>
 								{/if}
-								{#if canCreateGuestShares}
+								{#if canCreateGuestShares && !inExternal}
 									<button
 										class="text-muted-foreground/40 hover:text-foreground transition-colors"
 										onclick={() => openShare(entry)}
@@ -880,6 +1110,7 @@
 										<Share2 size={14} />
 									</button>
 								{/if}
+								{#if !inExternal}
 								<button
 									class="text-muted-foreground/40 hover:text-foreground transition-colors"
 									onclick={() => startRename(entry)}
@@ -887,6 +1118,7 @@
 									title="Rename">
 									<Pencil size={14} />
 								</button>
+								{/if}
 								<button
 									class="text-muted-foreground/40 hover:text-foreground transition-colors"
 									onclick={() => openPicker([entry], 'copy')}
@@ -894,6 +1126,7 @@
 									title="Copy to…">
 									<Copy size={14} />
 								</button>
+								{#if !inExternal}
 								<button
 									class="text-muted-foreground/40 hover:text-foreground transition-colors"
 									onclick={() => openPicker([entry], 'move')}
@@ -908,6 +1141,7 @@
 									title="Delete">
 									<Trash2 size={14} />
 								</button>
+								{/if}
 							</div>
 						</td>
 					{/if}
@@ -1060,7 +1294,7 @@
 			<div class="shrink-0 flex items-center justify-between px-4 py-2 border-b border-border">
 				<span class="text-sm font-semibold text-white font-mono">{previewFile.name}{editing ? ' (editing)' : ''}</span>
 				<div class="flex items-center gap-2">
-					{#if cat === 'text' && !isRoot}
+					{#if cat === 'text' && !isRoot && !inExternal}
 						{#if editing}
 							<Button size="xs" onclick={saveEdit} disabled={editSaving}>
 								{editSaving ? 'Saving…' : 'Save'}

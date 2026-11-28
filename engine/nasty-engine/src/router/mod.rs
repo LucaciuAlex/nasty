@@ -22,6 +22,7 @@ mod subvolume;
 mod system;
 mod vm;
 
+pub(crate) use fs::bind_address_pending;
 pub(crate) use vm::{CreateVmDiskRequest, VmDiskCandidate};
 
 use crate::AppState;
@@ -387,7 +388,6 @@ fn is_read_only(method: &str) -> bool {
 fn collection_for_method(method: &str) -> Option<&'static str> {
     match method {
         "vm.disk.create" => Some("subvolume"),
-        m if m.starts_with("fs.device.") => Some("filesystem"),
         m if m.starts_with("fs.") && !is_read_only(m) => Some("filesystem"),
         m if m.starts_with("device.") && !is_read_only(m) => Some("filesystem"),
         m if m.starts_with("subvolume.") && !is_read_only(m) => Some("subvolume"),
@@ -1653,6 +1653,10 @@ pub(crate) async fn evaluate_active_alerts_inner(
                 device: d.device,
                 transport: d.transport,
                 temperature_c: d.temperature_c,
+                disk_type: alerts::DiskType::from_smart(
+                    d.nvme.is_some() || d.native_interface.as_deref() == Some("nvme"),
+                    d.rotational,
+                ),
                 health_passed: d.health_passed,
                 smart_status: d.smart_status,
                 critical_attrs_with_value,
@@ -1982,7 +1986,10 @@ async fn read_reconcile_progress(uuid: &str) -> ReconcileProgressSample {
     let Some(guard) = ReconcileProgressReadGuard::acquire(uuid) else {
         return ReconcileProgressSample::Unavailable;
     };
-    let path = format!("/sys/fs/bcachefs/{uuid}/internal/moving_ctxts");
+    let path = format!(
+        "{}/internal/moving_ctxts",
+        nasty_storage::filesystem::fs_sysfs_dir(uuid)
+    );
     let read = tokio::task::spawn_blocking(move || {
         let _guard = guard;
         std::fs::read_to_string(path)
@@ -2068,7 +2075,7 @@ fn clear_reconcile_tracker(fs_name: &str) {
 /// Read bcachefs error counters from sysfs. The completeness flag prevents a
 /// partial zero from resolving an alert while retaining any confirmed errors.
 pub(super) async fn read_bcachefs_error_count(uuid: &str) -> (u64, bool) {
-    let counters_dir = format!("/sys/fs/bcachefs/{uuid}/counters");
+    let counters_dir = format!("{}/counters", nasty_storage::filesystem::fs_sysfs_dir(uuid));
     let mut total = 0u64;
     let mut complete = true;
     for name in ["io_read_errors", "io_write_errors", "io_checksum_errors"] {
@@ -2118,6 +2125,21 @@ mod tests {
     #[test]
     fn vm_disk_creation_emits_a_subvolume_event() {
         assert_eq!(collection_for_method("vm.disk.create"), Some("subvolume"));
+    }
+
+    #[test]
+    fn device_status_reads_do_not_emit_events() {
+        // The Filesystems page refreshes on "filesystem" events and polls
+        // this status, so emitting here made every refresh trigger another.
+        assert_eq!(collection_for_method("fs.device.remove.status"), None);
+        assert_eq!(
+            collection_for_method("fs.device.remove"),
+            Some("filesystem")
+        );
+        assert_eq!(
+            collection_for_method("fs.device.evacuate"),
+            Some("filesystem")
+        );
     }
 
     #[test]
