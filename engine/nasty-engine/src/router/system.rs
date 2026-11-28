@@ -823,7 +823,11 @@ pub(super) async fn try_route(
                 },
                 Err(e) => invalid(req, e),
             }
-        }
+        },
+        "system.tailscale.login" => match state.tailscale.login().await {
+            Ok(v) => ok(req, v),
+            Err(e) => err(req, e),
+        },
         "system.tailscale.connect" => match parse_params(req) {
             Ok(p) => match state.tailscale.connect(p).await {
                 Ok(v) => {
