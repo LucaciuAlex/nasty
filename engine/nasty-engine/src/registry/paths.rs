@@ -210,6 +210,7 @@ mod tests {
         assert_eq!(translate("vm.kill").0, HttpVerb::Post);
         assert_eq!(translate("vm.snapshot").0, HttpVerb::Post);
         // Tailscale / SSH side-effects
+        assert_eq!(translate("system.tailscale.login").0, HttpVerb::Post);
         assert_eq!(translate("system.tailscale.connect").0, HttpVerb::Post);
         assert_eq!(translate("system.tailscale.disconnect").0, HttpVerb::Post);
         // Backup operations

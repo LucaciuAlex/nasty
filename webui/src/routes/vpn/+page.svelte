@@ -1,57 +1,112 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
-	import { getClient } from '$lib/client';
-	import { withToast } from '$lib/toast.svelte';
-	import { Button } from '$lib/components/ui/button';
-	import type { TailscaleStatus } from '$lib/types';
+	import { onMount } from "svelte";
+	import { onDestroy } from "svelte";
+	import { getClient } from "$lib/client";
+	import { withToast } from "$lib/toast.svelte";
+	import { Button } from "$lib/components/ui/button";
+	import type { TailscaleStatus } from "$lib/types";
 
 	const client = getClient();
 
 	let tsStatus: TailscaleStatus | null = $state(null);
-	let tsAuthKey = $state('');
+	let tsAuthKey = $state("");
 	let tsAcceptRoutes = $state(false);
 	let tsLoading = $state(false);
+	let tsLoginUrl: string | null = $state(null);
 
 	onMount(async () => {
 		try {
-			tsStatus = await client.call<TailscaleStatus>('system.tailscale.get');
+			tsStatus = await client.call<TailscaleStatus>(
+				"system.tailscale.get",
+			);
 			tsAcceptRoutes = tsStatus.accept_routes;
-		} catch { /* tailscale module may not be enabled */ }
+		} catch {
+			/* tailscale module may not be enabled */
+		}
 	});
 
 	async function saveAcceptRoutes() {
 		tsLoading = true;
 		const result = await withToast(
-			() => client.call<TailscaleStatus>('system.tailscale.set_accept_routes', { accept_routes: tsAcceptRoutes }),
-			tsAcceptRoutes ? 'Tailnet routes enabled' : 'Tailnet routes disabled'
+			() =>
+				client.call<TailscaleStatus>(
+					"system.tailscale.set_accept_routes",
+					{ accept_routes: tsAcceptRoutes },
+				),
+			tsAcceptRoutes
+				? "Tailnet routes enabled"
+				: "Tailnet routes disabled",
 		);
 		if (result) tsStatus = result;
 		tsAcceptRoutes = tsStatus?.accept_routes ?? false;
 		tsLoading = false;
 	}
+
+	async function tailscaleLogin() {
+		await withToast(async () => {
+			const result = await client.call<{ login_url: string }>(
+				"system.tailscale.login",
+			);
+
+			tsLoginUrl = result.login_url;
+		}, "⬆️ Click the link ");
+		await refreshStatusTillConnected();
+	}
+
+	async function refreshStatusTillConnected() {
+		if (!tsLoginUrl) return;
+
+		try {
+			do {
+				const result = await client.call<TailscaleStatus>(
+					"system.tailscale.get",
+				);
+				tsStatus = result;
+			} while (!tsStatus.connected);
+			tsLoginUrl = null;
+			tsAuthKey = "";
+		} catch {
+			/* tailscale module may not be enabled */
+		}
+	}
 </script>
 
 <div>
-	<p class="text-sm text-muted-foreground mt-0.5">Secure remote access via Tailscale.</p>
+	<p class="text-sm text-muted-foreground mt-0.5">
+		Secure remote access via Tailscale.
+	</p>
 </div>
 
 <div class="mt-6 max-w-xl space-y-6">
 	<div>
 		<h3 class="text-lg font-semibold mb-1">Tailscale VPN</h3>
-		<p class="text-sm text-muted-foreground">Connect your NASty to a Tailscale network for secure remote access.</p>
+		<p class="text-sm text-muted-foreground">
+			Connect your NASty to a Tailscale network for secure remote access.
+		</p>
 		<p class="mt-2 text-xs text-muted-foreground">
-			Tailscale is managed by NixOS, so updates from the Tailscale admin console are not supported.
-			Refresh <a href="/update#version" class="underline">Tailscale package source</a> under System → Update → Upstream instead.
+			Tailscale is managed by NixOS, so updates from the Tailscale admin
+			console are not supported. Refresh <a
+				href="/update#version"
+				class="underline">Tailscale package source</a
+			> under System → Update → Upstream instead.
 		</p>
 	</div>
 
 	{#if tsStatus}
 		<div class="rounded-lg border p-4 space-y-2">
 			<label class="flex items-center gap-2 text-sm">
-				<input type="checkbox" bind:checked={tsAcceptRoutes} onchange={saveAcceptRoutes} disabled={tsLoading} />
+				<input
+					type="checkbox"
+					bind:checked={tsAcceptRoutes}
+					onchange={saveAcceptRoutes}
+					disabled={tsLoading}
+				/>
 				Accept routes advertised by other tailnet nodes
 			</label>
-			<p class="text-xs text-amber-500">Do not enable this if a subnet router advertises this host's own LAN. It can make the NAS unreachable from the LAN.</p>
+			<p class="text-xs text-amber-500">
+				Do not enable this if a subnet router advertises this host's own
+				LAN. It can make the NAS unreachable from the LAN.
+			</p>
 		</div>
 	{/if}
 
@@ -59,19 +114,31 @@
 		<p class="text-muted-foreground">Loading...</p>
 	{:else if tsStatus.connected}
 		<!-- Connected state -->
-		<div class="rounded-lg border border-green-500/30 bg-green-500/5 p-4 space-y-2">
+		<div
+			class="rounded-lg border border-green-500/30 bg-green-500/5 p-4 space-y-2"
+		>
 			<div class="flex items-center gap-2">
 				<span class="w-2 h-2 rounded-full bg-green-500"></span>
-				<span class="text-sm font-medium text-green-500">Connected</span>
+				<span class="text-sm font-medium text-green-500">Connected</span
+				>
 			</div>
 			{#if tsStatus.ip}
-				<div class="text-sm"><span class="text-muted-foreground">Tailscale IP:</span> <span class="font-mono">{tsStatus.ip}</span></div>
+				<div class="text-sm">
+					<span class="text-muted-foreground">Tailscale IP:</span>
+					<span class="font-mono">{tsStatus.ip}</span>
+				</div>
 			{/if}
 			{#if tsStatus.hostname}
-				<div class="text-sm"><span class="text-muted-foreground">Hostname:</span> {tsStatus.hostname}</div>
+				<div class="text-sm">
+					<span class="text-muted-foreground">Hostname:</span>
+					{tsStatus.hostname}
+				</div>
 			{/if}
 			{#if tsStatus.version}
-				<div class="text-sm"><span class="text-muted-foreground">Version:</span> {tsStatus.version}</div>
+				<div class="text-sm">
+					<span class="text-muted-foreground">Version:</span>
+					{tsStatus.version}
+				</div>
 			{/if}
 		</div>
 
@@ -81,17 +148,17 @@
 			onclick={async () => {
 				tsLoading = true;
 				const result = await withToast(
-					() => client.call('system.tailscale.disconnect'),
-					'Tailscale disconnected'
+					() => client.call("system.tailscale.disconnect"),
+					"Tailscale disconnected",
 				);
 				if (result) {
 					tsStatus = result as TailscaleStatus;
-					tsAuthKey = '';
+					tsAuthKey = "";
 				}
 				tsLoading = false;
 			}}
 		>
-			{tsLoading ? 'Disconnecting...' : 'Disconnect'}
+			{tsLoading ? "Disconnecting..." : "Disconnect"}
 		</Button>
 	{:else}
 		<!-- Disconnected state -->
@@ -104,25 +171,36 @@
 
 		<div class="space-y-4">
 			{#if tsStatus?.has_auth_key}
-				<p class="text-xs text-muted-foreground">A stored auth key is available. Click Reconnect to use it, or enter a new key below.</p>
+				<p class="text-xs text-muted-foreground">
+					A stored auth key is available. Click Reconnect to use it,
+					or enter a new key below.
+				</p>
 				<Button
 					disabled={tsLoading}
 					onclick={async () => {
 						tsLoading = true;
 						const result = await withToast(
-							() => client.call('system.tailscale.connect', { auth_key: '', accept_routes: tsAcceptRoutes }),
-							'Tailscale connected'
+							() =>
+								client.call("system.tailscale.connect", {
+									auth_key: "",
+									accept_routes: tsAcceptRoutes,
+								}),
+							"Tailscale connected",
 						);
 						if (result) tsStatus = result as TailscaleStatus;
 						tsLoading = false;
 					}}
 				>
-					{tsLoading ? 'Connecting...' : 'Reconnect'}
+					{tsLoading ? "Connecting..." : "Reconnect"}
 				</Button>
 			{/if}
 
 			<div>
-				<label for="ts-authkey" class="block text-sm font-medium mb-1">{tsStatus?.has_auth_key ? 'New Auth Key (optional)' : 'Auth Key'}</label>
+				<label for="ts-authkey" class="block text-sm font-medium mb-1"
+					>{tsStatus?.has_auth_key
+						? "New Auth Key (optional)"
+						: "Auth Key"}</label
+				>
 				<input
 					id="ts-authkey"
 					type="password"
@@ -131,7 +209,11 @@
 					class="w-full max-w-md rounded-md border bg-background px-3 py-2 text-sm"
 				/>
 				<p class="text-xs text-muted-foreground mt-1">
-					Generate at <a href="https://login.tailscale.com/admin/settings/keys" target="_blank" class="underline">Tailscale admin console</a>. Use a reusable key for persistent connections.
+					Generate at <a
+						href="https://login.tailscale.com/admin/settings/keys"
+						target="_blank"
+						class="underline">Tailscale admin console</a
+					>. Use a reusable key for persistent connections.
 				</p>
 			</div>
 
@@ -140,18 +222,45 @@
 				onclick={async () => {
 					tsLoading = true;
 					const result = await withToast(
-						() => client.call('system.tailscale.connect', { auth_key: tsAuthKey, accept_routes: tsAcceptRoutes }),
-						'Tailscale connected'
+						() =>
+							client.call("system.tailscale.connect", {
+								auth_key: tsAuthKey,
+								accept_routes: tsAcceptRoutes,
+							}),
+						"Tailscale connected",
 					);
 					if (result) {
 						tsStatus = result as TailscaleStatus;
-						tsAuthKey = '';
+						tsAuthKey = "";
 					}
 					tsLoading = false;
 				}}
 			>
-				{tsLoading ? 'Connecting...' : 'Connect with new key'}
+				{tsLoading ? "Connecting..." : "Connect with new key"}
 			</Button>
+		</div>
+
+		<div class="space-y-3">
+			<Button
+				onclick={tailscaleLogin}
+				disabled={tsLoading || !!tsLoginUrl}
+				class="inline-flex items-center gap-2"
+			>
+				<span>Tailscale login</span>
+			</Button>
+
+			{#if tsLoginUrl}
+				<div class="rounded-lg bg-gray-200 p-4 text-black space-y-3">
+					<a
+						href={tsLoginUrl}
+						target="_blank"
+						rel="noopener noreferrer"
+						class="text-blue-600 underline hover:text-blue-800"
+					>
+						{tsLoginUrl}
+					</a>
+				</div>
+			{/if}
 		</div>
 	{/if}
 </div>

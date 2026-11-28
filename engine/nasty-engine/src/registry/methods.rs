@@ -70,7 +70,8 @@ use nasty_system::rdma::{RdmaSetRequest, RdmaStatus};
 use nasty_system::secure_boot::ReadinessReport;
 use nasty_system::secure_boot_enrollment::{EnrollmentState, EnrollmentStatusResponse};
 use nasty_system::settings::{AcmeStatus, HostTlsStatus, OidcSettings, Settings, SettingsUpdate};
-use nasty_system::tailscale::{TailscaleConnectRequest, TailscaleRoutesRequest, TailscaleStatus};
+use nasty_system::tailscale::{
+    TailscaleConnectRequest, TailscaleRoutesRequest, TailscaleStatus, TailscaleLoginResponse};
 use nasty_system::tuning::{TuningConfig, TuningUpdate};
 use nasty_system::update::{
     Generation, ReleaseChannel, UpdateBuildDirConfig, UpdateInfo, UpdateStatus, VersionInfo,
@@ -1952,6 +1953,13 @@ pub(super) fn registry(generator: &mut SchemaGenerator) -> Vec<(&'static str, Ve
                     role: MethodRole::Any,
                     params: MethodParams::None,
                     result: Some(gen_schema::<TailscaleStatus>(generator)),
+                },
+                Method {
+                    name: "system.tailscale.login",
+                    desc: "Initiate browser-based Tailscale authentication and return the login URL.",
+                    role: MethodRole::Admin,
+                    params: MethodParams::None,
+                    result: Some(gen_schema::<TailscaleLoginResponse>(generator)),
                 },
                 Method {
                     name: "system.tailscale.connect",

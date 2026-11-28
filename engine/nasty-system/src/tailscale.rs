@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, Command};
+use tokio::time::timeout;
+
 const STATE_PATH: &str = "/var/lib/nasty/tailscale.json";
 const SYSTEMD_UNIT: &str = "nasty-tailscale";
 const TAILSCALE_SOCKET: &str = "/run/tailscale/tailscaled.sock";
@@ -59,6 +65,12 @@ pub struct TailscaleStatus {
     pub has_auth_key: bool,
 }
 
+/// Browser authentication URL returned by Tailscale.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TailscaleLoginResponse {
+    pub login_url: String,
+}
+
 pub struct TailscaleService {
     config: Arc<RwLock<TailscaleConfig>>,
 }
@@ -104,6 +116,56 @@ impl TailscaleService {
             version,
             has_auth_key: config.auth_key.is_some(),
         }
+    }
+
+    /// Initiate browser-based Tailscale authentication.
+    pub async fn login(&self) -> Result<TailscaleLoginResponse, String> {
+        let mut config = self.config.write().await;
+
+        info!("Starting Tailscale browser login");
+
+        // Start the daemon if it isn't already running.
+        if !is_daemon_running().await {
+            start_tailscale(None, config.accept_routes).await?;
+        }
+
+        let socket_arg = format!("--socket={TAILSCALE_SOCKET}");
+
+        // Initiate browser authentication. This command returns after
+        // producing the URL; authentication itself completes asynchronously.
+        let (output, mut child) = run_cmd_partial(
+            "tailscale",
+            &[&socket_arg, "login", accept_routes_arg(config.accept_routes)],
+            Duration::from_secs(1),
+        )
+        .await
+        .map_err(|e| format!("Failed to run tailscale login: {e}"))?;
+
+        // Reap the child process in the background once browser auth finishes (or times out)
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+
+        // Extract the URL rather than returning arbitrary CLI output.
+        let login_url = output
+            .split_whitespace()
+            .find(|word| word.starts_with("https://login.tailscale.com/"))
+            .ok_or_else(|| {
+                format!("Tailscale did not return a login URL. Output: {}", output.trim())
+            })?
+            .to_string();
+
+        // Preserve any previously configured auth key.
+        let mut next = config.clone();
+        next.enabled = true;
+
+        save_config(&next)
+            .await
+            .map_err(|e| format!("Failed to save Tailscale config: {e}"))?;
+
+        *config = next;
+
+        Ok(TailscaleLoginResponse { login_url })
     }
 
     /// Connect to Tailscale with the given auth key.
@@ -183,6 +245,7 @@ impl TailscaleService {
         drop(config);
         Ok(self.get().await)
     }
+
 }
 
 // ── Lifecycle commands ──────────────────────────────────────────
@@ -355,6 +418,49 @@ async fn run_cmd(program: &str, args: &[&str]) -> Result<String, String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         Err(format!("{program} failed: {stderr}"))
     }
+}
+
+async fn run_cmd_partial(
+    program: &str,
+    args: &[&str],
+    wait_duration: Duration,
+) -> std::io::Result<(String, Child)> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut stdout = child.stdout.take().expect("stdout was piped");
+    let mut stderr = child.stderr.take().expect("stderr was piped");
+
+    let mut collected_output = Vec::new();
+    let mut out_buf = [0u8; 1024];
+    let mut err_buf = [0u8; 1024];
+
+    let _ = timeout(wait_duration, async {
+        loop {
+            tokio::select! {
+                res = stdout.read(&mut out_buf) => {
+                    match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => collected_output.extend_from_slice(&out_buf[..n]),
+                    }
+                }
+                res = stderr.read(&mut err_buf) => {
+                    match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => collected_output.extend_from_slice(&err_buf[..n]),
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    let partial_text = String::from_utf8_lossy(&collected_output).to_string();
+    Ok((partial_text, child))
 }
 
 #[cfg(test)]
