@@ -75,7 +75,7 @@ export interface SystemHealth {
 
 /** A long-running array operation in progress (#528). */
 export interface ActiveOperation {
-	kind: string; // "evacuate" | "scrub" | "reconcile"
+	kind: string; // "evacuate" | "remove" | "scrub" | "reconcile"
 	fs: string;
 	target?: string | null;
 	progress_percent?: number | null;
@@ -94,7 +94,7 @@ export interface SystemStatus {
 /** A controllable data operation for the Operations panel (#553), from
  * `system.operations.list`. Carries the action the UI can take. */
 export interface Operation {
-	kind: string; // "scrub" | "evacuate" | "reconcile" | "copygc"
+	kind: string; // "scrub" | "evacuate" | "remove" | "reconcile" | "copygc"
 	fs: string;
 	target?: string | null;
 	run_id?: string | null;
@@ -108,6 +108,34 @@ export interface Operation {
 	last_outcome?: 'ok' | 'errors' | 'corrected' | 'uncorrected' | 'failed_corrected' | 'failed_uncorrected' | 'failed' | 'cancelled' | null;
 	detail: string;
 	control: string; // "start" | "cancel" | "pause" | "resume" | "none"
+}
+
+/** A long-running engine operation (#1032), e.g. a device removal. */
+export interface Job {
+	id: string;
+	kind: string;
+	filesystem: string;
+	target: string;
+	state: 'running' | 'succeeded' | 'refused' | 'failed' | 'cancelled';
+	started_at: number;
+	finished_at: number | null;
+	error: string | null;
+	cancel_requested: boolean;
+	forced: boolean;
+	/** Who started it; set on file copy jobs. */
+	user?: string;
+	/** Byte progress and per-item errors; set on file copy jobs. */
+	progress?: JobProgress;
+}
+
+export interface JobProgress {
+	bytes_done: number;
+	bytes_total: number;
+	/** The file being copied. */
+	current: string;
+	/** The first errors, each naming what failed; `error_count` counts all. */
+	errors: string[];
+	error_count: number;
 }
 
 /** Scrub schedule state returned by `fs.scrub.schedule.update`. */
@@ -593,6 +621,20 @@ export interface DeviceIoScheduler {
 	configured: string | null;
 }
 
+/** A drive outside any pool that can be mounted read-only (#1080). */
+export interface ExternalDrive {
+	/** Block device; empty when the drive was unplugged without ejecting. */
+	device: string;
+	/** Shown in the Files page as `@external/<name>`. */
+	name: string;
+	label: string | null;
+	fs_type: string;
+	size_bytes: number;
+	model: string | null;
+	transport: string | null;
+	mounted: boolean;
+}
+
 export interface BlockDevice {
 	path: string;
 	size_bytes: number;
@@ -958,6 +1000,8 @@ export interface DiskHealth {
 	nvme?: NvmeHealth;
 	scsi?: ScsiHealth;
 	ata?: AtaHealth;
+	/** Last poll found the drive spun down; SMART fields predate it. */
+	standby?: boolean;
 }
 
 /** PCIe link state for a storage controller, sourced from
@@ -1256,6 +1300,7 @@ export interface Settings {
 	tls_dns_resolver: string | null;
 	tls_dns_propagation_wait: number | null;
 	telemetry_enabled: boolean;
+	smart_poll_minutes: number;
 	oidc: OidcSettings;
 }
 
@@ -1530,8 +1575,11 @@ export interface AlertRule {
 	condition: AlertCondition;
 	threshold: number;
 	severity: AlertSeverity;
+	/** Disk temperature rules only; absent means every disk. */
+	disk_type?: DiskType;
 }
 
+export type DiskType = 'hdd' | 'ssd' | 'nvme';
 export type AlertMetric = 'fs_usage_percent' | 'cpu_load_percent' | 'memory_usage_percent' | 'disk_temperature' | 'smart_health' | 'smart_attribute' | 'swap_usage_percent' | 'bcachefs_degraded' | 'bcachefs_device_error' | 'bcachefs_device_state' | 'bcachefs_io_errors' | 'bcachefs_scrub_errors' | 'bcachefs_reconcile_stalled' | 'root_disk_free_gb' | 'boot_disk_free_mb' | 'certificate_expiry_days' | 'certificate_renewal_failure' | 'backup_failure' | 'kernel_errors';
 export type AlertCondition = 'above' | 'below' | 'equals';
 export type AlertSeverity = 'warning' | 'critical';

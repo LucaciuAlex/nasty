@@ -337,6 +337,11 @@ let
         assert any(fs["name"] == "smoke-pool" for fs in fs_list), (
             f"created filesystem missing from fs.list: {fs_list!r}"
         )
+        # Options go through sysfs. A filesystem that has only had one device
+        # gets a sysfs directory named after the device, not its UUID.
+        call(ws, "fs.options.update", 4001, {"name": "smoke-pool", "compression": "lz4"})
+        smoke_fs = call(ws, "fs.get", 4002, {"name": "smoke-pool"})
+        assert smoke_fs["options"]["compression"] == "lz4", f"compression not applied: {smoke_fs['options']!r}"
 
         # Disk ownership is reserved even when a VM is stopped. Exercise the
         # RPC safeguards independently of the frontend picker.
@@ -613,6 +618,16 @@ pkgs.testers.runNixOSTest {
     machine.start(allow_reboot=True)
 
     machine.succeed("nasty-top --version | grep -Fq '0.0.11'")
+    # nasty-run detaches long jobs into their own unit, outside nasty-engine,
+    # so they survive the WebUI terminal closing and engine restarts.
+    started = machine.succeed("cd /tmp && nasty-run -n smoke-job sleep 300")
+    job = next(w for w in started.split() if w.startswith("nasty-job-smoke-job-"))
+    machine.succeed(f"systemctl is-active --quiet {job}")
+    machine.succeed(f"systemctl show -p Nice --value {job} | grep -qx 10")
+    machine.succeed(f"systemctl show -p WorkingDirectory --value {job} | grep -qx /tmp")
+    machine.succeed(f"systemctl stop {job}")
+    machine.fail(f"systemctl is-active --quiet {job}")
+    machine.fail("nasty-run no-such-command-xyz")
     machine.succeed("command -v sqlite3 && sqlite3 --version")
     machine.succeed("7zz | grep -Fq '7-Zip'")
     machine.succeed("ncdu --version | grep -Fq 'ncdu 2.12.0'")

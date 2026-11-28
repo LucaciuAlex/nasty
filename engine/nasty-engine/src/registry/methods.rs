@@ -628,6 +628,35 @@ pub(super) fn registry(generator: &mut SchemaGenerator) -> Vec<(&'static str, Ve
                     result: None,
                 },
                 Method {
+                    name: "device.external.list",
+                    desc: "List drives outside any pool that can be mounted read-only for copying (#1080): exFAT, FAT, NTFS or ext on a disk with nothing else in use. Requires an unscoped session.",
+                    role: MethodRole::Any,
+                    params: MethodParams::None,
+                    result: Some(gen_schema::<Vec<nasty_storage::external::ExternalDrive>>(
+                        generator,
+                    )),
+                },
+                Method {
+                    name: "device.external.mount",
+                    desc: "Mount an external drive read-only under /run/nasty/external; the Files page shows it as @external/<name>.",
+                    role: MethodRole::Admin,
+                    params: MethodParams::Schema(gen_schema::<
+                        nasty_storage::external::ExternalDriveRequest,
+                    >(generator)),
+                    result: Some(gen_schema::<nasty_storage::external::ExternalDrive>(
+                        generator,
+                    )),
+                },
+                Method {
+                    name: "device.external.unmount",
+                    desc: "Eject an external drive: unmount it so it can be unplugged. Takes the device or the drive's name.",
+                    role: MethodRole::Admin,
+                    params: MethodParams::Schema(gen_schema::<
+                        nasty_storage::external::ExternalDriveRequest,
+                    >(generator)),
+                    result: None,
+                },
+                Method {
                     name: "device.set_io_scheduler",
                     desc: "Set and persist the I/O scheduler on the physical whole disk owning a queue, or stop managing it without changing the active scheduler. Device aliases and partitions are resolved through sysfs.",
                     role: MethodRole::Admin,
@@ -810,10 +839,17 @@ pub(super) fn registry(generator: &mut SchemaGenerator) -> Vec<(&'static str, Ve
                 },
                 Method {
                     name: "fs.device.remove",
-                    desc: "Remove a device from a filesystem. The device should be fully evacuated first.",
+                    desc: "Start removing a device from a filesystem. bcachefs migrates its data off first, which can take hours, so this returns a running job at once; follow it with `fs.device.remove.status`. A refused removal ends in state `refused` with bcachefs's message in `error`. Cancel with `fs.device.evacuate.cancel`.",
                     role: MethodRole::Admin,
                     params: MethodParams::Schema(gen_schema::<DeviceActionRequest>(generator)),
-                    result: Some(gen_schema::<Filesystem>(generator)),
+                    result: Some(gen_schema::<nasty_common::jobs::Job>(generator)),
+                },
+                Method {
+                    name: "fs.device.remove.status",
+                    desc: "List running and recently finished device removals on a filesystem (the last 20 finished, up to 24 hours; cleared on engine restart). Filesystem-scoped sessions may read only their assigned filesystem.",
+                    role: MethodRole::Any,
+                    params: MethodParams::AdHoc(ad_hoc_one("filesystem", "Filesystem name.")),
+                    result: Some(gen_schema::<Vec<nasty_common::jobs::Job>>(generator)),
                 },
                 Method {
                     name: "fs.device.evacuate",

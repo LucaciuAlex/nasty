@@ -228,6 +228,43 @@ async fn bcachefs_unlock_with_key(device: &str, key_bytes: &[u8]) -> Result<(), 
     Ok(())
 }
 
+/// How a device removal that was started ended without removing the device.
+#[derive(Debug, Error)]
+pub enum DeviceRemoveError {
+    /// bcachefs ran and declined; the message is its own stderr.
+    #[error("{0}")]
+    Refused(String),
+    /// bcachefs could not run, was stopped, or left the device in place.
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// Whether `device` (a path, or the member index of a missing member) is
+/// still part of `fs`.
+fn is_member(fs: &Filesystem, device: &str) -> bool {
+    let index = device.parse::<u32>().ok();
+    fs.devices
+        .iter()
+        .any(|d| d.path == device || (index.is_some() && d.member_index == index))
+}
+
+/// `pkill -f` regex matching exactly the command line `device_remove` runs.
+fn device_remove_pattern(device: &str, mount_point: &str) -> String {
+    let escape = |s: &str| {
+        s.chars()
+            .flat_map(|c| {
+                let special = "\\.^$|?*+()[]{}".contains(c);
+                special.then_some('\\').into_iter().chain([c])
+            })
+            .collect::<String>()
+    };
+    format!(
+        "^bcachefs device remove (--force --force-metadata )?{} {}$",
+        escape(device),
+        escape(mount_point)
+    )
+}
+
 #[derive(Debug, Error)]
 pub enum FilesystemError {
     #[error("bcachefs command failed: {0}")]
@@ -877,7 +914,39 @@ struct MemberInfo {
 /// How long a cached `list()` result stays valid.
 const FS_LIST_CACHE_TTL: Duration = Duration::from_secs(3);
 
-type ListCache = Arc<Mutex<Option<(Instant, Vec<Filesystem>)>>>;
+type ListCache = Arc<Mutex<ListCacheState>>;
+
+/// Cached `list()` result. `generation` is bumped by every invalidation so
+/// a discovery that started before a mutation can't store stale data.
+#[derive(Default)]
+struct ListCacheState {
+    entry: Option<(Instant, Vec<Filesystem>)>,
+    generation: u64,
+}
+
+impl ListCacheState {
+    fn fresh(&self) -> Option<&Vec<Filesystem>> {
+        self.entry
+            .as_ref()
+            .filter(|(ts, _)| ts.elapsed() < FS_LIST_CACHE_TTL)
+            .map(|(_, data)| data)
+    }
+
+    /// Store a discovery started at `generation`, unless the cache was
+    /// invalidated since (its result may predate a mutation).
+    fn store(&mut self, generation: u64, data: Vec<Filesystem>) -> bool {
+        let current = self.generation == generation;
+        if current {
+            self.entry = Some((Instant::now(), data));
+        }
+        current
+    }
+
+    fn invalidate(&mut self) {
+        self.entry = None;
+        self.generation += 1;
+    }
+}
 type ScrubStateMap = Arc<Mutex<HashMap<String, ScrubStatus>>>;
 type MountStateMap = Arc<Mutex<HashMap<String, MountFailure>>>;
 type FsckStateMap = Arc<Mutex<HashMap<String, FsckStatus>>>;
@@ -2366,9 +2435,21 @@ fn build_create_format_args(req: &CreateFilesystemRequest, devices: &[DeviceSpec
     args
 }
 
+fn observed(filesystems: Vec<Filesystem>) -> Vec<Filesystem> {
+    nasty_common::diagnostics::observe_pools(
+        filesystems
+            .iter()
+            .map(|fs| (fs.total_bytes, fs.devices.len() as u64)),
+    );
+    filesystems
+}
+
 #[derive(Clone)]
 pub struct FilesystemService {
     list_cache: ListCache,
+    /// One discovery at a time: concurrent `list()` callers on a cache miss
+    /// wait for it instead of each reading every device again.
+    list_discovery: Arc<Mutex<()>>,
     /// Serializes operations that can claim, repartition, wipe, mount, or
     /// unmount block devices. Identity checks still protect against changes
     /// made by other processes, but this closes in-process lifecycle races.
@@ -2465,7 +2546,8 @@ impl FilesystemService {
             }
         };
         Self {
-            list_cache: Arc::new(Mutex::new(None)),
+            list_cache: Arc::new(Mutex::new(ListCacheState::default())),
+            list_discovery: Arc::new(Mutex::new(())),
             block_mutations: Arc::new(Mutex::new(())),
             scrub_admission: Arc::new(Mutex::new(())),
             scrub_state: Arc::new(Mutex::new(scrub)),
@@ -2482,7 +2564,7 @@ impl FilesystemService {
     /// Invalidate the cached `list()` result.
     /// Call this after any mutation (create, mount, unmount, destroy, etc.).
     pub async fn invalidate_list_cache(&self) {
-        *self.list_cache.lock().await = None;
+        self.list_cache.lock().await.invalidate();
     }
 
     /// Record (and persist) the most recent failed mount for `name`.
@@ -2646,34 +2728,33 @@ impl FilesystemService {
             let cache = self.list_cache.lock().await;
             timing.finish(true);
             drop(timing);
-            if let Some((ts, ref data)) = *cache
-                && ts.elapsed() < FS_LIST_CACHE_TTL
-            {
-                nasty_common::diagnostics::observe_pools(
-                    data.iter()
-                        .map(|fs| (fs.total_bytes, fs.devices.len() as u64)),
-                );
-                return Ok(data.clone());
+            if let Some(data) = cache.fresh() {
+                return Ok(observed(data.clone()));
             }
         }
+
+        let _discovery = self.list_discovery.lock().await;
+        // Another caller may have finished a discovery while we waited.
+        let generation = {
+            let cache = self.list_cache.lock().await;
+            if let Some(data) = cache.fresh() {
+                return Ok(observed(data.clone()));
+            }
+            cache.generation
+        };
 
         let mut timing = nasty_common::diagnostics::Stage::new("filesystem.discovery");
         let result = self.list_uncached().await;
         timing.finish(result.is_ok());
         drop(timing);
         let result = result?;
-        nasty_common::diagnostics::observe_pools(
-            result
-                .iter()
-                .map(|fs| (fs.total_bytes, fs.devices.len() as u64)),
-        );
 
-        {
-            let mut cache = self.list_cache.lock().await;
-            *cache = Some((Instant::now(), result.clone()));
-        }
+        self.list_cache
+            .lock()
+            .await
+            .store(generation, result.clone());
 
-        Ok(result)
+        Ok(observed(result))
     }
 
     /// List UUID-bound registrations that are absent from live discovery.
@@ -3713,7 +3794,7 @@ impl FilesystemService {
         }
 
         let uuid = &fs.uuid;
-        let base = format!("/sys/fs/bcachefs/{uuid}/options");
+        let base = format!("{}/options", fs_sysfs_dir(uuid));
 
         async fn write_opt(base: &str, name: &str, value: &str) -> Result<(), FilesystemError> {
             let path = format!("{base}/{name}");
@@ -3914,7 +3995,7 @@ impl FilesystemService {
             "lsblk",
             &[
                 "-Jbno",
-                "NAME,SIZE,TYPE,MOUNTPOINT,FSTYPE,PTTYPE,ROTA,MODEL,SERIAL,VENDOR,TRAN,UUID",
+                "NAME,SIZE,TYPE,MOUNTPOINT,FSTYPE,PTTYPE,ROTA,MODEL,SERIAL,VENDOR,TRAN,UUID,LABEL",
             ],
         )
         .await
@@ -4003,6 +4084,7 @@ impl FilesystemService {
                     let vendor = pick("vendor");
                     let transport = pick("tran");
                     let fs_uuid = pick("uuid");
+                    let label = pick("label");
 
                     let smart = smart_by_path
                         .get(format!("/dev/{name}").as_str())
@@ -4047,6 +4129,7 @@ impl FilesystemService {
                             partition_table_type: pick("pttype"),
                             parent_path: parent_disk.map(|name| format!("/dev/{name}")),
                             fs_uuid,
+                            label,
                             in_use: in_fs || actually_mounted,
                             rotational: classification.rotational,
                             device_class: classification.device_class,
@@ -4237,6 +4320,7 @@ impl FilesystemService {
                             partition_table_type: None,
                             parent_path: Some(disk_path.clone()),
                             fs_uuid: None,
+                            label: None,
                             in_use: false,
                             rotational,
                             device_class,
@@ -4512,20 +4596,41 @@ impl FilesystemService {
         self.get(&req.filesystem).await
     }
 
-    /// Remove a device from a mounted filesystem.
-    /// This evacuates data first, then removes the device.
-    /// bcachefs device remove <device> <mountpoint>
-    pub async fn device_remove(
+    /// Checks that must pass before a removal job is started, so the caller
+    /// gets an immediate error instead of a job that fails at once.
+    pub async fn device_remove_preflight(
         &self,
-        req: DeviceActionRequest,
-    ) -> Result<Filesystem, FilesystemError> {
+        req: &DeviceActionRequest,
+    ) -> Result<(), FilesystemError> {
         let fs = self.get(&req.filesystem).await?;
         if !fs.mounted {
             return Err(FilesystemError::CommandFailed(
                 "filesystem must be mounted to remove a device".to_string(),
             ));
         }
-        let mount_point = fs.mount_point.as_ref().unwrap();
+        if !is_member(&fs, &req.device) {
+            return Err(FilesystemError::InvalidInput(format!(
+                "{} is not a member of filesystem '{}'",
+                req.device, req.filesystem
+            )));
+        }
+        Ok(())
+    }
+
+    /// Remove a device from a mounted filesystem, running to completion.
+    /// bcachefs migrates the device's data off first, which can take hours,
+    /// so callers run this in the background (#1032).
+    /// bcachefs device remove <device> <mountpoint>
+    pub async fn device_remove(&self, req: &DeviceActionRequest) -> Result<(), DeviceRemoveError> {
+        let fs = self
+            .get(&req.filesystem)
+            .await
+            .map_err(|e| DeviceRemoveError::Failed(e.to_string()))?;
+        let Some(mount_point) = fs.mount_point.as_ref().filter(|_| fs.mounted) else {
+            return Err(DeviceRemoveError::Failed(
+                "filesystem must be mounted to remove a device".to_string(),
+            ));
+        };
 
         info!(
             "Removing device {} from filesystem '{}'{}",
@@ -4545,12 +4650,39 @@ impl FilesystemService {
         }
         args.push(&req.device);
         args.push(mount_point);
-        cmd::run_ok_bulk("bcachefs", &args)
+        let output = cmd::run_bulk("bcachefs", &args)
             .await
-            .map_err(FilesystemError::CommandFailed)?;
-
+            .map_err(|e| DeviceRemoveError::Failed(format!("failed to execute bcachefs: {e}")))?;
         self.invalidate_list_cache().await;
-        self.get(&req.filesystem).await
+
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        match output.status.code() {
+            Some(0) => {}
+            Some(code) if stderr.is_empty() => {
+                return Err(DeviceRemoveError::Refused(format!(
+                    "bcachefs exited with status {code}"
+                )));
+            }
+            Some(_) => return Err(DeviceRemoveError::Refused(stderr)),
+            None => {
+                return Err(DeviceRemoveError::Failed(format!(
+                    "bcachefs was stopped before finishing ({})",
+                    output.status
+                )));
+            }
+        }
+        // A clean exit is not proof: confirm the member is actually gone.
+        let fs = self
+            .get(&req.filesystem)
+            .await
+            .map_err(|e| DeviceRemoveError::Failed(e.to_string()))?;
+        if is_member(&fs, &req.device) {
+            return Err(DeviceRemoveError::Failed(format!(
+                "bcachefs exited successfully but {} is still a member of '{}'",
+                req.device, req.filesystem
+            )));
+        }
+        Ok(())
     }
 
     /// Evacuate all data off a device (move to other devices in the filesystem).
@@ -4607,12 +4739,12 @@ impl FilesystemService {
         Ok(())
     }
 
-    /// Cancel a running device evacuation: terminate the
-    /// `bcachefs device evacuate <device>` process and return the device
-    /// to `rw` so it rejoins normal operation. Data already migrated off
-    /// stays migrated; the device simply keeps what's left. Both steps
-    /// are best-effort (`pkill` exits 1 when the child already finished).
-    /// (#553)
+    /// Cancel a running device evacuation or removal: terminate the
+    /// `bcachefs device evacuate <device>` or `bcachefs device remove`
+    /// process and return the device to `rw` so it rejoins normal
+    /// operation. Data already migrated off stays migrated; the device
+    /// simply keeps what's left. Every step is best-effort (`pkill` exits 1
+    /// when the child already finished). (#553, #1032)
     pub async fn device_evacuate_cancel(
         &self,
         name: &str,
@@ -4627,6 +4759,11 @@ impl FilesystemService {
         let pattern = format!("bcachefs device evacuate {device}");
         info!("Cancelling evacuation of {device} on '{name}' via pkill -TERM -f '{pattern}'");
         nasty_common::cmd::try_run("pkill", &["-TERM", "-f", &pattern]).await;
+        if let Some(mount_point) = fs.mount_point.as_deref() {
+            let pattern = device_remove_pattern(device, mount_point);
+            info!("Cancelling removal of {device} on '{name}' via pkill -TERM -f '{pattern}'");
+            nasty_common::cmd::try_run("pkill", &["-TERM", "-f", &pattern]).await;
+        }
         self.evacuating.lock().await.remove(device);
         // Return the device to read-write so it's usable again; the
         // partial drain is harmless (replicas were preserved throughout).
@@ -4747,7 +4884,7 @@ impl FilesystemService {
         // Find the sysfs dev-N directory whose `block` symlink resolves to our device.
         // The symlink target ends with the kernel device name (e.g. "sdc").
         let dev_name = req.device.trim_start_matches("/dev/");
-        let sysfs_base = format!("/sys/fs/bcachefs/{}", fs.uuid);
+        let sysfs_base = fs_sysfs_dir(&fs.uuid);
         let mut label_path: Option<std::path::PathBuf> = None;
 
         let mut rd = tokio::fs::read_dir(&sysfs_base).await.map_err(|e| {
@@ -5565,7 +5702,7 @@ impl FilesystemService {
 
     /// Read reconcile_enabled from sysfs for a mounted filesystem.
     async fn reconcile_enabled(&self, uuid: &str) -> bool {
-        let path = format!("/sys/fs/bcachefs/{uuid}/options/reconcile_enabled");
+        let path = format!("{}/options/reconcile_enabled", fs_sysfs_dir(uuid));
         tokio::fs::read_to_string(&path)
             .await
             .map(|s| s.trim() != "0")
@@ -5584,7 +5721,7 @@ impl FilesystemService {
                 "filesystem must be mounted to toggle reconcile".to_string(),
             ));
         }
-        let path = format!("/sys/fs/bcachefs/{}/options/reconcile_enabled", fs.uuid);
+        let path = format!("{}/options/reconcile_enabled", fs_sysfs_dir(&fs.uuid));
         let val = if enabled { "1" } else { "0" };
         info!("Setting reconcile_enabled={val} on filesystem '{name}'");
         tokio::fs::write(&path, val)
@@ -5602,7 +5739,7 @@ impl FilesystemService {
         if !fs.mounted {
             return Ok(None);
         }
-        let path = format!("/sys/fs/bcachefs/{}/options/copygc_enabled", fs.uuid);
+        let path = format!("{}/options/copygc_enabled", fs_sysfs_dir(&fs.uuid));
         Ok(match tokio::fs::read_to_string(&path).await {
             Ok(s) => Some(s.trim() != "0"),
             Err(_) => None,
@@ -5623,7 +5760,7 @@ impl FilesystemService {
                 "filesystem must be mounted to toggle copygc".to_string(),
             ));
         }
-        let path = format!("/sys/fs/bcachefs/{}/options/copygc_enabled", fs.uuid);
+        let path = format!("{}/options/copygc_enabled", fs_sysfs_dir(&fs.uuid));
         let val = if enabled { "1" } else { "0" };
         info!("Setting copygc_enabled={val} on filesystem '{name}'");
         tokio::fs::write(&path, val)
@@ -5641,7 +5778,7 @@ impl FilesystemService {
         if !fs.mounted {
             return Vec::new();
         }
-        let path = format!("/sys/fs/bcachefs/{}/internal/moving_ctxts", fs.uuid);
+        let path = format!("{}/internal/moving_ctxts", fs_sysfs_dir(&fs.uuid));
         let raw = tokio::fs::read_to_string(&path).await.unwrap_or_default();
         parse_moving_ctxts(&raw)
     }
@@ -6001,6 +6138,9 @@ pub struct BlockDevice {
     /// offline/former member apart from a foreign disk (#472).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs_uuid: Option<String>,
+    /// Filesystem label from lsblk, e.g. a USB stick's volume name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// Whether the device is currently in use (mounted, in a filesystem, or has partitions in use).
     pub in_use: bool,
     /// Whether the underlying disk spins (false for NVMe/SSD, true for HDD).
@@ -6093,6 +6233,30 @@ async fn get_disk_free_space(disk_path: &str) -> Result<u64, String> {
     Ok(0)
 }
 
+/// `bcachefs show-super -f members_v2` output, cached per (uuid, device
+/// set). show-super reads the superblock off the disk, bypassing the page
+/// cache, so under heavy pool I/O one call took 30-40 s and stalled every
+/// discovery (#1051). What we use it for (per-slot Rotational, slot of a
+/// dropped path) only changes with the member set, which is the cache key.
+/// shortcut: a Rotational flag flipped outside NASty while the device set is
+/// unchanged stays stale until the engine restarts.
+async fn members_v2_cached(uuid: &str, device_paths: &[String], first_dev: &str) -> String {
+    type Cache = std::sync::Mutex<HashMap<(String, Vec<String>), String>>;
+    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = (uuid.to_string(), device_paths.to_vec());
+    if let Some(hit) = cache.lock().unwrap().get(&key) {
+        return hit.clone();
+    }
+    match cmd::run_ok("bcachefs", &["show-super", "-f", "members_v2", first_dev]).await {
+        Ok(out) => {
+            cache.lock().unwrap().insert(key, out.clone());
+            out
+        }
+        Err(_) => String::new(),
+    }
+}
+
 /// Read per-device info (labels, durability) for a mounted bcachefs filesystem.
 /// Uses `bcachefs show-super` on the first device to extract member info.
 async fn read_fs_devices(uuid: &str, device_paths: &[String]) -> Vec<FilesystemDevice> {
@@ -6101,9 +6265,7 @@ async fn read_fs_devices(uuid: &str, device_paths: &[String]) -> Vec<FilesystemD
         None => return Vec::new(),
     };
 
-    let member_info = cmd::run_ok("bcachefs", &["show-super", "-f", "members_v2", first_dev])
-        .await
-        .unwrap_or_default();
+    let member_info = members_v2_cached(uuid, device_paths, first_dev).await;
 
     // The authoritative member set for a mounted pool (incl. missing
     // members — phantom dev-N with no block device). Empty when unmounted.
@@ -6422,6 +6584,31 @@ async fn find_sysfs_member<'a>(
     members.get(resolved.to_str()?).copied()
 }
 
+/// Data types holding sectors on a device, from the usage table that opens
+/// sysfs `dev-N/alloc_debug` (`<type> <buckets> <sectors> <fragmented>`).
+/// `None` when no table rows parse, so the caller can fall back.
+fn has_data_from_alloc_debug(text: &str) -> Option<String> {
+    let mut parsed = false;
+    let mut types = Vec::new();
+    for line in text.lines().skip_while(|l| l.trim().is_empty()) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.is_empty() {
+            break; // end of the usage table; reserves etc. follow
+        }
+        let [name, _buckets, sectors, _fragmented] = cols[..] else {
+            continue;
+        };
+        let Ok(sectors) = sectors.parse::<u64>() else {
+            continue;
+        };
+        parsed = true;
+        if sectors > 0 && !matches!(name, "free" | "sb" | "need_gc_gens" | "need_discard") {
+            types.push(name);
+        }
+    }
+    parsed.then(|| types.join(","))
+}
+
 /// Read one sysfs attribute file, trimmed; `None` if absent/empty or the
 /// bcachefs "unset" sentinel `(none)`.
 async fn read_sysfs_attr(dir: &str, attr: &str) -> Option<String> {
@@ -6433,7 +6620,7 @@ async fn read_sysfs_attr(dir: &str, attr: &str) -> Option<String> {
 }
 
 async fn read_device_sysfs(uuid: &str) -> Vec<DeviceSysfs> {
-    let base = format!("/sys/fs/bcachefs/{uuid}");
+    let base = fs_sysfs_dir(uuid);
     let mut out = Vec::new();
     let mut rd = match tokio::fs::read_dir(&base).await {
         Ok(r) => r,
@@ -6489,7 +6676,16 @@ async fn read_device_sysfs(uuid: &str) -> Vec<DeviceSysfs> {
                 .await
                 .and_then(|s| s.parse().ok()),
             data_allowed: read_sysfs_attr(&dir, "data_allowed").await,
-            has_data: read_sysfs_attr(&dir, "has_data").await,
+            // The superblock `has_data` flags miss user data (seen on 1.39.7
+            // even without EC, and EC extents never add their devices), so
+            // derive it from live per-device usage; fall back to the flags.
+            has_data: match read_sysfs_attr(&dir, "alloc_debug")
+                .await
+                .and_then(|s| has_data_from_alloc_debug(&s))
+            {
+                Some(types) => Some(types).filter(|t| !t.is_empty()),
+                None => read_sysfs_attr(&dir, "has_data").await,
+            },
             discard: read_sysfs_attr(&dir, "discard")
                 .await
                 .map(|s| s == "1" || s == "true"),
@@ -6521,7 +6717,7 @@ async fn read_fs_options_sysfs(uuid: &str) -> FilesystemOptions {
         return FilesystemOptions::default();
     }
 
-    let base = format!("/sys/fs/bcachefs/{uuid}/options");
+    let base = format!("{}/options", fs_sysfs_dir(uuid));
 
     async fn read_opt(base: &str, name: &str) -> Option<String> {
         let path = format!("{base}/{name}");
@@ -6714,6 +6910,36 @@ fn resolve_mount_devices(devices: Vec<String>, sysfs_base: &std::path::Path) -> 
 
 /// Where the kernel exposes mounted bcachefs filesystems.
 const SYSFS_BCACHEFS: &str = "/sys/fs/bcachefs";
+
+/// Sysfs directory of the mounted filesystem with this UUID. bcachefs names it
+/// after the UUID only once the filesystem has had more than one device; until
+/// then it is the device's kernel name (bcachefs 1.39 `fs/init/fs.c`), which
+/// udev's by-uuid link resolves to.
+pub fn fs_sysfs_dir(uuid: &str) -> String {
+    fs_sysfs_dir_in(
+        std::path::Path::new(SYSFS_BCACHEFS),
+        std::path::Path::new("/dev/disk/by-uuid"),
+        uuid,
+    )
+    .to_string_lossy()
+    .into_owned()
+}
+
+fn fs_sysfs_dir_in(
+    base: &std::path::Path,
+    by_uuid: &std::path::Path,
+    uuid: &str,
+) -> std::path::PathBuf {
+    let by_name = base.join(uuid);
+    if by_name.is_dir() {
+        return by_name;
+    }
+    std::fs::canonicalize(by_uuid.join(uuid))
+        .ok()
+        .and_then(|device| device.file_name().map(|name| base.join(name)))
+        .filter(|dir| dir.is_dir())
+        .unwrap_or(by_name)
+}
 
 /// Parse /proc/mounts for bcachefs entries.
 /// Returns map of mount_point -> list of devices.
@@ -8481,6 +8707,19 @@ async fn verify_filesystem_device_identity(fs: &Filesystem) -> Result<(), Filesy
 mod tests {
     use super::*;
 
+    #[test]
+    fn list_cache_drops_discovery_that_predates_an_invalidation() {
+        let mut cache = ListCacheState::default();
+        // A discovery starts, then a mount invalidates the cache.
+        let started = cache.generation;
+        cache.invalidate();
+        assert!(!cache.store(started, Vec::new()));
+        assert!(cache.fresh().is_none());
+        // A discovery started after the invalidation is kept.
+        assert!(cache.store(cache.generation, Vec::new()));
+        assert!(cache.fresh().is_some());
+    }
+
     #[tokio::test]
     async fn sysfs_members_match_device_aliases_without_guessing_missing_members() {
         use std::os::unix::fs::symlink;
@@ -8705,6 +8944,28 @@ mod tests {
         assert!(target.is_dir());
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn removed_device_membership_checks_path_and_missing_member_index() {
+        let mut fs = filesystem_fixture("pool", "uuid");
+        fs.devices = vec![
+            serde_json::from_value(serde_json::json!({"path": "/dev/sdd"})).unwrap(),
+            serde_json::from_value(serde_json::json!({"path": "", "member_index": 3})).unwrap(),
+        ];
+        assert!(is_member(&fs, "/dev/sdd"));
+        assert!(is_member(&fs, "3"));
+        assert!(!is_member(&fs, "/dev/sde"));
+        assert!(!is_member(&fs, "4"));
+    }
+
+    #[test]
+    fn device_remove_cancel_pattern_matches_only_that_removal() {
+        let pattern = device_remove_pattern("/dev/sdd", "/fs/pool.a");
+        assert_eq!(
+            pattern,
+            r"^bcachefs device remove (--force --force-metadata )?/dev/sdd /fs/pool\.a$"
+        );
     }
 
     fn filesystem_fixture(name: &str, uuid: &str) -> Filesystem {
@@ -9704,6 +9965,34 @@ weird_future_op: ...
     }
 
     #[test]
+    fn fs_sysfs_dir_follows_by_uuid_for_single_device_filesystems() {
+        let root = std::env::temp_dir().join(format!("nasty-sysfs-dir-{}", uuid::Uuid::new_v4()));
+        let (base, by_uuid, dev) = (root.join("sys"), root.join("by-uuid"), root.join("dev"));
+        let multi = "11111111-1111-1111-1111-111111111111";
+        let single = "22222222-2222-2222-2222-222222222222";
+        for dir in [
+            base.join(multi),
+            base.join("vdb"),
+            by_uuid.clone(),
+            dev.clone(),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(dev.join("vdb"), "").unwrap();
+        std::os::unix::fs::symlink(dev.join("vdb"), by_uuid.join(single)).unwrap();
+
+        assert_eq!(fs_sysfs_dir_in(&base, &by_uuid, multi), base.join(multi));
+        assert_eq!(fs_sysfs_dir_in(&base, &by_uuid, single), base.join("vdb"));
+        let unknown = "33333333-3333-3333-3333-333333333333";
+        assert_eq!(
+            fs_sysfs_dir_in(&base, &by_uuid, unknown),
+            base.join(unknown),
+            "unmounted or unknown keeps the UUID path"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn resolve_mount_devices_swaps_by_uuid_source_for_sysfs_members() {
         let (base, uuid) = sysfs_fixture(&[("dev-0", "../sdb"), ("dev-1", "../sdd")]);
 
@@ -10163,6 +10452,44 @@ sda                     70.5G         4.0K        14.1M        70.5G   100%  off
             scrub_outcome_after_cancel(ScrubOutcome::Ok, None, Some(0), true),
             ScrubOutcome::Ok
         );
+    }
+
+    #[test]
+    fn has_data_from_alloc_debug_reports_data_types_with_sectors() {
+        // Real dev-0 output from a 1.39.7 box whose `has_data` read
+        // `journal,btree` despite ~9 GiB of user data; parity/stripe edited
+        // in to cover erasure-coded pools.
+        let text = "\
+                     buckets         sectors      fragmented
+free                   41176               0               0
+sb                         4            6152            2040
+journal                  400          819200               0
+btree                    175          139776          218624
+user                    8925        18204240           74160
+cached                     0               0               0
+parity                   900         1835008               0
+stripe                  1800         3670016               0
+need_gc_gens               0               0               0
+need_discard             520               0               0
+unstriped                  0               0               0
+multiple                   0               0               0
+capacity               51200
+
+reserves:
+stripe                  1614
+normal                   814
+copygc                    14
+btree                      7
+";
+        assert_eq!(
+            has_data_from_alloc_debug(text).as_deref(),
+            Some("journal,btree,user,parity,stripe")
+        );
+        assert_eq!(
+            has_data_from_alloc_debug("free 5 0 0\nuser 0 0 0\n").as_deref(),
+            Some("")
+        );
+        assert_eq!(has_data_from_alloc_debug("garbage\n"), None);
     }
 
     #[test]

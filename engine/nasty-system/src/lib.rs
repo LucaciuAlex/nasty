@@ -5,6 +5,7 @@ pub mod firewall;
 pub mod firmware;
 pub mod guest_tools;
 pub mod hardware;
+pub mod netwatch;
 pub mod network;
 pub mod notifications;
 pub mod nut;
@@ -142,7 +143,7 @@ pub struct ServiceStatus {
 /// always visible while it runs.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ActiveOperation {
-    /// "evacuate" | "scrub" | "reconcile".
+    /// "evacuate" | "remove" | "scrub" | "reconcile" | "copy".
     pub kind: String,
     /// Filesystem the operation is running on.
     pub fs: String,
@@ -175,7 +176,7 @@ pub struct CustomConfig {
 /// can be resumed.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Operation {
-    /// "scrub" | "evacuate" | "reconcile" | "copygc".
+    /// "scrub" | "evacuate" | "remove" | "reconcile" | "copygc" | "copy".
     pub kind: String,
     /// Filesystem the operation belongs to.
     pub fs: String,
